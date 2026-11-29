@@ -531,10 +531,16 @@ func (e *Emulator) Close() error {
 	e.closeOnce.Do(func() {
 		close(e.stopChan)
 
+		// Close only the response pipe to unblock vt.Read in responseLoop.
+		// vt.Close also changes an unsynchronized flag, which races with
+		// concurrent vt.Read/Write; io.PipeWriter.Close is concurrency-safe.
+		if input, ok := e.vt.InputPipe().(io.Closer); ok {
+			if err := input.Close(); err != nil {
+				closeErr = err
+			}
+		}
+
 		if e.isPipe {
-			// Leave the vt emulator open here. Its Close method races with
-			// concurrent Read/Write calls, and the pipe/PTY closures are enough to
-			// stop the goroutines that feed it.
 			if e.writer != nil {
 				if err := e.writer.Close(); err != nil && closeErr == nil {
 					closeErr = err
@@ -553,9 +559,6 @@ func (e *Emulator) Close() error {
 				closeErr = err
 			}
 		}
-		// Intentionally do not call e.vt.Close(); the upstream vt emulator does
-		// not synchronize Close with Read/Write, and we already stop further I/O
-		// by closing the pipe/PTY endpoints above.
 	})
 
 	return closeErr
