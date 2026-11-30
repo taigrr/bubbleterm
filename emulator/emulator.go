@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,6 +95,28 @@ type Emulator struct {
 	cursorStyle  vt.CursorStyle
 	cursorSteady bool // true = not blinking; zero value (false) = blinking, matching DEC default
 	cursorColor  color.Color
+
+	// mouseModes holds the mouse-tracking modes (X10, normal, highlight,
+	// button-event, any-event) the running application has enabled, tracked
+	// via vt EnableMode/DisableMode callbacks. Like the cursor fields above,
+	// it is only written inside e.vt.Write under e.mu.Lock.
+	mouseModes map[ansi.DECMode]struct{}
+}
+
+// isMouseTrackingMode reports whether mode is one of the DEC private modes
+// that make the terminal report mouse events to the application. The list
+// matches the modes charmbracelet/x/vt consults in SendMouse.
+func isMouseTrackingMode(mode ansi.Mode) (ansi.DECMode, bool) {
+	m, ok := mode.(ansi.DECMode)
+	if !ok {
+		return 0, false
+	}
+	switch m {
+	case ansi.ModeMouseX10, ansi.ModeMouseNormal, ansi.ModeMouseHighlight,
+		ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent:
+		return m, true
+	}
+	return 0, false
 }
 
 // EmittedFrame represents a rendered frame from the terminal.
@@ -112,6 +135,8 @@ func newEmulator(cols, rows int) *Emulator {
 		width:    cols,
 		height:   rows,
 		damaged:  true, // Initial render needed
+
+		mouseModes: make(map[ansi.DECMode]struct{}),
 	}
 	e.lastRows = splitIntoRows("", cols, rows)
 	e.vt.SetCallbacks(vt.Callbacks{
@@ -123,6 +148,16 @@ func newEmulator(cols, rows int) *Emulator {
 			e.cursorSteady = steady
 		},
 		CursorColor: func(c color.Color) { e.cursorColor = c },
+		EnableMode: func(mode ansi.Mode) {
+			if m, ok := isMouseTrackingMode(mode); ok {
+				e.mouseModes[m] = struct{}{}
+			}
+		},
+		DisableMode: func(mode ansi.Mode) {
+			if m, ok := isMouseTrackingMode(mode); ok {
+				delete(e.mouseModes, m)
+			}
+		},
 	})
 	return e
 }
@@ -345,6 +380,97 @@ func (e *Emulator) CursorAppearance() CursorAppearance {
 		Blink: !e.cursorSteady,
 		Color: e.cursorColor,
 	}
+}
+
+// MouseReportingEnabled reports whether the running application has enabled
+// mouse tracking (DECSET 9, 1000, 1001, 1002 or 1003). When it has, mouse
+// events, including the wheel, should be forwarded to the application rather
+// than used to scroll the scrollback history. A full terminal reset (RIS,
+// ESC c) also disables it, since vt re-applies every default mode through
+// setMode, which fires DisableMode.
+func (e *Emulator) MouseReportingEnabled() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.mouseModes) > 0
+}
+
+// IsAltScreen reports whether the terminal is currently showing the
+// alternate screen (DECSET 1047/1049), as full-screen applications such as
+// vim, less or htop do. The alternate screen has no scrollback.
+func (e *Emulator) IsAltScreen() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.vt.IsAltScreen()
+}
+
+// ScrollbackLen returns the number of lines in the main screen's scrollback
+// buffer, i.e. lines that have scrolled off the top of the screen. Lines are
+// indexed from 0 (oldest) to ScrollbackLen()-1 (most recent).
+func (e *Emulator) ScrollbackLen() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.vt.ScrollbackLen()
+}
+
+// ScrollbackLine returns a copy of the cells of scrollback line i, where 0 is
+// the oldest line. Trailing blank cells are trimmed by the upstream buffer, so
+// the line may be shorter than the screen width. It returns nil if i is out of
+// range.
+func (e *Emulator) ScrollbackLine(i int) []uv.Cell {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	sb := e.vt.Scrollback()
+	if sb == nil {
+		return nil
+	}
+	line := sb.Line(i)
+	if line == nil {
+		return nil
+	}
+	return slices.Clone(line)
+}
+
+// ScrollbackRows renders scrollback lines [start, end) as ANSI strings padded
+// to the current screen width, in the same format as EmittedFrame.Rows. Lines
+// wider than the screen (e.g. after a resize) are truncated. The range is
+// clamped to the available scrollback.
+func (e *Emulator) ScrollbackRows(start, end int) []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	sb := e.vt.Scrollback()
+	if sb == nil {
+		return nil
+	}
+	start = max(start, 0)
+	end = min(end, sb.Len())
+	if start >= end {
+		return nil
+	}
+	rows := make([]string, 0, end-start)
+	for i := start; i < end; i++ {
+		row := sb.Line(i).Render()
+		if ansi.StringWidth(row) > e.width {
+			row = ansi.Truncate(row, e.width, "")
+		}
+		rows = append(rows, padRow(row, e.width))
+	}
+	return rows
+}
+
+// SetScrollbackSize sets the maximum number of lines kept in the scrollback
+// buffer. If the buffer currently holds more lines, the oldest are dropped.
+// Values <= 0 are ignored.
+func (e *Emulator) SetScrollbackSize(n int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.vt.SetScrollbackSize(n)
+}
+
+// ClearScrollback removes all lines from the scrollback buffer.
+func (e *Emulator) ClearScrollback() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.vt.ClearScrollback()
 }
 
 // SetOnExit sets a callback function that will be called when the process exits
