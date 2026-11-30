@@ -461,9 +461,13 @@ func (e *Emulator) Write(data []byte) (int, error) {
 	return e.pty.Write(data)
 }
 
-// SendKey sends a key event to the terminal
+// SendKey sends a key event to the terminal.
+// It returns io.ErrShortWrite if the input is only partially delivered.
 func (e *Emulator) SendKey(key string) error {
-	_, err := e.Write([]byte(key))
+	n, err := e.Write([]byte(key))
+	if err == nil && n < len(key) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
