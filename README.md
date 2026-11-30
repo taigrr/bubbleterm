@@ -206,6 +206,37 @@ terminal.SetAutoPoll(false)
 cmd := terminal.UpdateTerminal() // Manual poll
 ```
 
+### Scrollback
+
+Lines that scroll off the top of the main screen are kept in a scrollback
+buffer (10,000 lines by default). The mouse wheel scrolls through it
+automatically, unless the running program enabled mouse reporting or is on
+the alternate screen (vim, less, htop), in which case the wheel is forwarded
+to the program. Any key press returns the view to the live screen; new output
+does not move a scrolled-back view.
+
+```go
+// Scroll programmatically (e.g. bind to shift+pgup / shift+pgdown)
+terminal.ScrollUp(10)
+terminal.ScrollDown(10)
+terminal.ResetScroll()
+
+// Show a "scrolled" indicator
+if terminal.ScrollOffset() > 0 {
+    // ...
+}
+
+// Emulator-level access
+emu := terminal.GetEmulator()
+n := emu.ScrollbackLen()           // lines in history, 0 = oldest
+cells := emu.ScrollbackLine(0)     // copy of the oldest line's cells
+rows := emu.ScrollbackRows(0, n)   // ANSI strings, padded to screen width
+emu.SetScrollbackSize(50_000)
+emu.ClearScrollback()
+emu.IsAltScreen()                  // alternate screen has no scrollback
+emu.MouseReportingEnabled()        // program wants mouse events
+```
+
 ## Limitations and Known Issues
 
 - We may decide to use a different emulator library in the future if it provides better performance or features

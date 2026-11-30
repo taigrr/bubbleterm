@@ -1,6 +1,7 @@
 package bubbleterm
 
 import (
+	"fmt"
 	"io"
 	"os/exec"
 	"strings"
@@ -615,16 +616,20 @@ func TestModelUpdateMouseMsgReturnsSendCommand(t *testing.T) {
 }
 
 func TestModelUpdateHandlesMouseWheelMsg(t *testing.T) {
-	pr, _ := io.Pipe()
-	_, iw := io.Pipe()
+	pr, pw := io.Pipe()
 
-	model, err := NewWithPipes(80, 24, pr, iw)
+	// Input must be drained: once mouse reporting is on, the wheel produces
+	// real escape sequences that are forwarded to the application.
+	model, err := NewWithPipes(80, 24, pr, discardWriteCloser{})
 	if err != nil {
 		t.Fatalf("NewWithPipes failed: %v", err)
 	}
 	defer model.Close()
 
-	// MouseWheelMsg should produce a command (not be silently dropped)
+	// With mouse tracking enabled by the application, MouseWheelMsg must be
+	// forwarded as a command (not be silently dropped or used for scrolling).
+	enableMouseReporting(t, model, pw)
+
 	_, cmd := model.Update(tea.MouseWheelMsg{X: 5, Y: 5, Button: tea.MouseWheelUp})
 	if cmd == nil {
 		t.Fatal("expected a command from MouseWheelMsg, got nil")
@@ -691,14 +696,16 @@ func TestModelUpdateTranslatedMouseIgnoresWrongEmulatorAndUnknownMessage(t *test
 }
 
 func TestModelUpdateHandlesTranslatedMouseWheelMsg(t *testing.T) {
-	pr, _ := io.Pipe()
-	_, iw := io.Pipe()
+	pr, pw := io.Pipe()
 
-	model, err := NewWithPipes(80, 24, pr, iw)
+	// Input must be drained: once mouse reporting is on, the wheel produces
+	// real escape sequences that are forwarded to the application.
+	model, err := NewWithPipes(80, 24, pr, discardWriteCloser{})
 	if err != nil {
 		t.Fatalf("NewWithPipes failed: %v", err)
 	}
 	defer model.Close()
+	enableMouseReporting(t, model, pw)
 
 	msg := translatedMouseMsg{
 		EmulatorID:  model.emulator.ID(),
@@ -903,6 +910,351 @@ func TestPollLatency(t *testing.T) {
 		t.Errorf("average latency %v exceeds %v threshold; channel notification may not be working", avg, threshold)
 	}
 }
+
+// discardWriteCloser accepts and drops all input sent to the terminal, so
+// commands that write input never block.
+type discardWriteCloser struct{}
+
+func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (discardWriteCloser) Close() error                { return nil }
+
+// newScrollTestModel returns a 20x5 model backed by a pipe, plus the writer
+// used to feed it program output.
+func newScrollTestModel(t *testing.T) (*Model, *io.PipeWriter) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	model, err := NewWithPipes(20, 5, pr, discardWriteCloser{})
+	if err != nil {
+		t.Fatalf("NewWithPipes failed: %v", err)
+	}
+	t.Cleanup(func() {
+		model.Close()
+		pw.Close()
+	})
+	return model, pw
+}
+
+// waitFor polls cond until it is true or a timeout elapses.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// feedOutput writes program output, waits until ready reports the emulator
+// has processed it, and then delivers the resulting frame to the model the
+// same way the poll loop does.
+func feedOutput(t *testing.T, model *Model, pw *io.PipeWriter, data string, what string, ready func() bool) {
+	t.Helper()
+	if _, err := pw.Write([]byte(data)); err != nil {
+		t.Fatalf("pipe write failed: %v", err)
+	}
+	waitFor(t, what, ready)
+	frame := model.GetEmulator().GetScreen()
+	model.Update(terminalOutputMsg{Frame: frame, EmulatorID: model.GetEmulator().ID()})
+}
+
+// feedLines writes numbered lines "line <from>" .. "line <to-1>", each
+// followed by CRLF, and waits until the scrollback holds wantScrollback lines.
+func feedLines(t *testing.T, model *Model, pw *io.PipeWriter, from, to, wantScrollback int) {
+	t.Helper()
+	var b strings.Builder
+	for i := from; i < to; i++ {
+		fmt.Fprintf(&b, "line %d\r\n", i)
+	}
+	emu := model.GetEmulator()
+	feedOutput(t, model, pw, b.String(), fmt.Sprintf("scrollback of %d lines", wantScrollback), func() bool {
+		return emu.ScrollbackLen() == wantScrollback
+	})
+}
+
+func enableMouseReporting(t *testing.T, model *Model, pw *io.PipeWriter) {
+	t.Helper()
+	emu := model.GetEmulator()
+	feedOutput(t, model, pw, "\x1b[?1000h", "mouse reporting", emu.MouseReportingEnabled)
+}
+
+// viewLines returns the plain-text rows of the model's view with trailing
+// padding removed.
+func viewLines(model *Model) []string {
+	lines := strings.Split(ansi.Strip(model.View().Content), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimRight(l, " ")
+	}
+	return lines
+}
+
+func assertView(t *testing.T, model *Model, want ...string) {
+	t.Helper()
+	got := viewLines(model)
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("view rows = %q, want %q", got, want)
+	}
+}
+
+func wheel(button tea.MouseButton) tea.MouseWheelMsg {
+	return tea.MouseWheelMsg{X: 1, Y: 1, Button: button}
+}
+
+func TestModelWheelScrollsScrollback(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	// 12 lines on a 5-row screen: lines 0-7 scroll into history, the screen
+	// shows lines 8-11 and a blank cursor row.
+	feedLines(t, model, pw, 0, 12, 8)
+	assertView(t, model, "line 8", "line 9", "line 10", "line 11", "")
+
+	_, cmd := model.Update(wheel(tea.MouseWheelUp))
+	if cmd != nil {
+		t.Fatal("expected no command when wheel scrolls history")
+	}
+	if got := model.ScrollOffset(); got != wheelScrollLines {
+		t.Fatalf("ScrollOffset = %d, want %d", got, wheelScrollLines)
+	}
+	assertView(t, model, "line 5", "line 6", "line 7", "line 8", "line 9")
+
+	_, cmd = model.Update(wheel(tea.MouseWheelDown))
+	if cmd != nil {
+		t.Fatal("expected no command when wheel scrolls history")
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0", got)
+	}
+	assertView(t, model, "line 8", "line 9", "line 10", "line 11", "")
+}
+
+func TestModelWheelScrollClampsToHistory(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	for range 10 {
+		model.Update(wheel(tea.MouseWheelUp))
+	}
+	if got := model.ScrollOffset(); got != 8 {
+		t.Fatalf("ScrollOffset = %d, want 8 (clamped to scrollback length)", got)
+	}
+	assertView(t, model, "line 0", "line 1", "line 2", "line 3", "line 4")
+
+	for range 10 {
+		model.Update(wheel(tea.MouseWheelDown))
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 (clamped to live screen)", got)
+	}
+}
+
+func TestModelWheelWithoutScrollbackStaysLive(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	emu := model.GetEmulator()
+	feedOutput(t, model, pw, "hello\r\n", "output", func() bool {
+		return emu.GetCells()[0][0].Content == "h"
+	})
+
+	_, cmd := model.Update(wheel(tea.MouseWheelUp))
+	if cmd != nil {
+		t.Fatal("expected no command for wheel in a plain shell")
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 with empty scrollback", got)
+	}
+}
+
+func TestModelTranslatedWheelScrollsScrollback(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	_, cmd := model.Update(translatedMouseMsg{
+		EmulatorID:  model.GetEmulator().ID(),
+		OriginalMsg: wheel(tea.MouseWheelUp),
+		X:           2,
+		Y:           2,
+	})
+	if cmd != nil {
+		t.Fatal("expected no command when translated wheel scrolls history")
+	}
+	if got := model.ScrollOffset(); got != wheelScrollLines {
+		t.Fatalf("ScrollOffset = %d, want %d", got, wheelScrollLines)
+	}
+}
+
+func TestModelWheelForwardedWhenMouseReportingEnabled(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	enableMouseReporting(t, model, pw)
+
+	_, cmd := model.Update(wheel(tea.MouseWheelUp))
+	if cmd == nil {
+		t.Fatal("expected wheel to be forwarded to the application")
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 when mouse reporting is enabled", got)
+	}
+}
+
+func TestModelWheelForwardedOnAltScreen(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	emu := model.GetEmulator()
+	feedOutput(t, model, pw, "\x1b[?1049h", "alt screen", emu.IsAltScreen)
+
+	_, cmd := model.Update(wheel(tea.MouseWheelUp))
+	if cmd == nil {
+		t.Fatal("expected wheel to be forwarded on the alternate screen")
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 on the alternate screen", got)
+	}
+}
+
+func TestModelEnteringAltScreenResetsScroll(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	model.Update(wheel(tea.MouseWheelUp))
+	if model.ScrollOffset() == 0 {
+		t.Fatal("expected model to be scrolled back")
+	}
+
+	emu := model.GetEmulator()
+	feedOutput(t, model, pw, "\x1b[?1049hALT", "alt screen", emu.IsAltScreen)
+
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 after entering alt screen", got)
+	}
+	if got := viewLines(model)[0]; got != "ALT" {
+		t.Fatalf("first view row = %q, want alt screen content %q", got, "ALT")
+	}
+}
+
+func TestModelKeyPressResetsScroll(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	model.Update(wheel(tea.MouseWheelUp))
+	if model.ScrollOffset() == 0 {
+		t.Fatal("expected model to be scrolled back")
+	}
+
+	_, cmd := model.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	if cmd == nil {
+		t.Fatal("expected key press to still be sent to the terminal")
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 after key press", got)
+	}
+	assertView(t, model, "line 8", "line 9", "line 10", "line 11", "")
+}
+
+func TestModelKeyPressWhenBlurredKeepsScroll(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	model.Update(wheel(tea.MouseWheelUp))
+	model.Blur()
+
+	model.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	if got := model.ScrollOffset(); got != wheelScrollLines {
+		t.Fatalf("ScrollOffset = %d, want %d (blurred key press is ignored)", got, wheelScrollLines)
+	}
+}
+
+func TestModelSendInputResetsScroll(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	model.ScrollUp(4)
+
+	if cmd := model.SendInput("ls\r"); cmd == nil {
+		t.Fatal("expected SendInput command")
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 after SendInput", got)
+	}
+}
+
+func TestModelScrollOffsetAnchoredOnNewOutput(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	model.Update(wheel(tea.MouseWheelUp))
+	assertView(t, model, "line 5", "line 6", "line 7", "line 8", "line 9")
+
+	// Two more lines push "line 8" and "line 9" into the scrollback. The
+	// scrolled view must stay on the same content instead of following.
+	feedLines(t, model, pw, 12, 14, 10)
+
+	if got := model.ScrollOffset(); got != wheelScrollLines+2 {
+		t.Fatalf("ScrollOffset = %d, want %d", got, wheelScrollLines+2)
+	}
+	assertView(t, model, "line 5", "line 6", "line 7", "line 8", "line 9")
+
+	// Returning to live shows the newest output.
+	model.ResetScroll()
+	assertView(t, model, "line 10", "line 11", "line 12", "line 13", "")
+}
+
+func TestModelLiveViewFollowsNewOutput(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	feedLines(t, model, pw, 12, 14, 10)
+
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0 while live", got)
+	}
+	assertView(t, model, "line 10", "line 11", "line 12", "line 13", "")
+}
+
+func TestModelScrollUpDownAPI(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	model.ScrollUp(6)
+	if got := model.ScrollOffset(); got != 6 {
+		t.Fatalf("ScrollOffset after ScrollUp(6) = %d, want 6", got)
+	}
+	// Scrolled further back than the screen height: the view shows history
+	// only.
+	assertView(t, model, "line 2", "line 3", "line 4", "line 5", "line 6")
+
+	model.ScrollDown(2)
+	if got := model.ScrollOffset(); got != 4 {
+		t.Fatalf("ScrollOffset after ScrollDown(2) = %d, want 4", got)
+	}
+
+	model.ScrollUp(100)
+	if got := model.ScrollOffset(); got != 8 {
+		t.Fatalf("ScrollOffset after ScrollUp(100) = %d, want 8", got)
+	}
+
+	model.ResetScroll()
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset after ResetScroll = %d, want 0", got)
+	}
+}
+
+func TestModelResizeResetsScroll(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+	model.ScrollUp(3)
+
+	model.Update(tea.WindowSizeMsg{Width: 30, Height: 6})
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset after resize = %d, want 0", got)
+	}
+}
+
+func TestModelScrolledViewHasScreenHeight(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	for offset := 1; offset <= 8; offset++ {
+		model.ScrollUp(1)
+		if got := len(strings.Split(model.View().Content, "\n")); got != 5 {
+			t.Fatalf("offset %d: view has %d rows, want 5", offset, got)
+		}
+	}
+}
+
 
 func BenchmarkPollLatency(b *testing.B) {
 	pr, pw := io.Pipe()
