@@ -10,14 +10,8 @@ import (
 
 func TestSGRStyleAndSelectiveReset(t *testing.T) {
 	terminal := newEmulator(8, 2)
-	// No I/O loops are needed: feed one complete child-output batch under the
-	// same lock used by the read loop, then inspect the public screen APIs.
-	terminal.mu.Lock()
-	_, err := terminal.vt.Write([]byte("\x1b[1;2;3;4;7;9mA\x1b[22;23;24;27;29mB\x1b[1;4mC\x1b[0mD"))
-	terminal.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = terminal.vt.Close() })
+	writeOutput(t, terminal, "\x1b[1;2;3;4;7;9mA\x1b[22;23;24;27;29mB\x1b[1;4mC\x1b[0mD")
 	cells := terminal.GetCells()
 	want := []uv.Style{
 		{Attrs: uv.AttrBold | uv.AttrFaint | uv.AttrItalic | uv.AttrReverse | uv.AttrStrikethrough, Underline: uv.UnderlineSingle},
@@ -44,12 +38,8 @@ func TestSGRStyleAndSelectiveReset(t *testing.T) {
 
 func TestSGRTrueColorAndDefaultReset(t *testing.T) {
 	terminal := newEmulator(8, 2)
-	terminal.mu.Lock()
-	_, err := terminal.vt.Write([]byte("\x1b[38;2;18;52;86;48;2;101;67;33mA\x1b[39mB\x1b[49mC"))
-	terminal.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = terminal.vt.Close() })
+	writeOutput(t, terminal, "\x1b[38;2;18;52;86;48;2;101;67;33mA\x1b[39mB\x1b[49mC")
 	foreground := color.RGBA{R: 18, G: 52, B: 86, A: 255}
 	background := color.RGBA{R: 101, G: 67, B: 33, A: 255}
 	want := []uv.Style{{Fg: foreground, Bg: background}, {Bg: background}, {}}
