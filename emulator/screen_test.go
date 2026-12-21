@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	vt "charm.land/cvt"
 	uv "github.com/charmbracelet/ultraviolet"
-	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 )
 
