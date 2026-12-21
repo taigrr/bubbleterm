@@ -25,18 +25,9 @@ func TestEraseRegions(t *testing.T) {
 			// Keep this synchronous to isolate screen semantics from transport timing.
 			emulator := newEmulator(5, 3)
 			defer emulator.vt.Close()
-			write := func(sequence string) {
-				t.Helper()
-				emulator.mu.Lock()
-				defer emulator.mu.Unlock()
-				if _, err := emulator.vt.Write([]byte(sequence)); err != nil {
-					t.Fatalf("terminal write: %v", err)
-				}
-				emulator.markDamaged()
-			}
-			write("ABCDE\r\nFGHIJ\r\nKLMNO\x1b[2;3H")
+			writeOutput(t, emulator, "ABCDE\r\nFGHIJ\r\nKLMNO\x1b[2;3H")
 			emulator.GetScreen()
-			write(test.sequence)
+			writeOutput(t, emulator, test.sequence)
 			frame := emulator.GetScreen()
 			if len(frame.Rows) != len(test.want) {
 				t.Fatalf("row count = %d, want %d", len(frame.Rows), len(test.want))
