@@ -216,8 +216,9 @@ Lines that scroll off the top of the main screen are kept in a scrollback
 buffer (10,000 lines by default). The mouse wheel scrolls through it
 automatically, unless the running program enabled mouse reporting or is on
 the alternate screen (vim, less, htop), in which case the wheel is forwarded
-to the program. Any key press returns the view to the live screen; new output
-does not move a scrolled-back view.
+to the program. Any key press, paste or click returns the view to the live
+screen; new output does not move a scrolled-back view (until the scrollback
+reaches its size limit and the oldest lines start being dropped).
 
 ```go
 // Scroll programmatically (e.g. bind to shift+pgup / shift+pgdown)

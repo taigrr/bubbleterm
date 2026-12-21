@@ -382,3 +382,20 @@ func TestScrollbackConcurrentAccess(t *testing.T) {
 		t.Fatalf("ScrollbackLen = %d, want %d", got, lines-4)
 	}
 }
+
+func TestGetScreenReportsScrollbackLen(t *testing.T) {
+	e, err := New(20, 5)
+	if err != nil {
+		t.Fatalf("failed to create emulator: %v", err)
+	}
+	defer e.Close()
+
+	writeLines(e, 12)
+	if got := e.GetScreen().ScrollbackLen; got != 8 {
+		t.Fatalf("frame ScrollbackLen = %d, want 8", got)
+	}
+	// An undamaged frame still reports the current length.
+	if got := e.GetScreen().ScrollbackLen; got != 8 {
+		t.Fatalf("undamaged frame ScrollbackLen = %d, want 8", got)
+	}
+}

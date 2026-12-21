@@ -1255,7 +1255,6 @@ func TestModelScrolledViewHasScreenHeight(t *testing.T) {
 	}
 }
 
-
 func BenchmarkPollLatency(b *testing.B) {
 	pr, pw := io.Pipe()
 	_, iw := io.Pipe()
@@ -1385,5 +1384,51 @@ func TestModelUpdateIgnoresPasteWhenBlurred(t *testing.T) {
 
 	if _, cmd := model.Update(tea.PasteMsg{Content: "x"}); cmd != nil {
 		t.Fatal("expected no command when blurred")
+	}
+}
+
+// TestModelScrollWithStaleFrameDoesNotDuplicateLines scrolls back after new
+// output reached the emulator but before its frame was delivered. The view
+// must stay consistent with the last delivered frame instead of showing the
+// newly scrolled-off lines twice.
+func TestModelScrollWithStaleFrameDoesNotDuplicateLines(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	emu := model.GetEmulator()
+	if _, err := pw.Write([]byte("line 12\r\nline 13\r\n")); err != nil {
+		t.Fatalf("pipe write failed: %v", err)
+	}
+	waitFor(t, "scrollback of 10 lines", func() bool { return emu.ScrollbackLen() == 10 })
+
+	model.ScrollUp(1)
+	assertView(t, model, "line 7", "line 8", "line 9", "line 10", "line 11")
+}
+
+func TestModelPasteResetsScroll(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	model.ScrollUp(wheelScrollLines)
+	model.Update(tea.PasteMsg{Content: "x"})
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset after paste = %d, want 0", got)
+	}
+
+	model.ScrollUp(wheelScrollLines)
+	model.Paste("x")
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset after Paste = %d, want 0", got)
+	}
+}
+
+func TestModelClickResetsScroll(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	model.ScrollUp(wheelScrollLines)
+	model.Update(tea.MouseClickMsg{X: 1, Y: 1, Button: tea.MouseLeft})
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset after click = %d, want 0", got)
 	}
 }

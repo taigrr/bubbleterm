@@ -131,6 +131,10 @@ const c1PasteEnd = "\x9b201~"
 type EmittedFrame struct {
 	Rows   []string     // Each row is a string with ANSI escape codes embedded
 	Damage []LineDamage // Lines that changed since the last GetScreen call
+	// ScrollbackLen is the scrollback length at the moment Rows was
+	// captured, so callers can combine Rows with ScrollbackRows without
+	// duplicating lines pushed into history after the frame was taken.
+	ScrollbackLen int
 }
 
 // newEmulator creates a base Emulator with common fields.
@@ -277,7 +281,7 @@ func (e *Emulator) GetScreen() EmittedFrame {
 	defer e.mu.Unlock()
 
 	if !e.damaged {
-		return EmittedFrame{Rows: e.lastRows}
+		return EmittedFrame{Rows: e.lastRows, ScrollbackLen: e.vt.ScrollbackLen()}
 	}
 
 	rendered := e.vt.Render()
@@ -300,7 +304,7 @@ func (e *Emulator) GetScreen() EmittedFrame {
 	e.lastCursor = snap
 
 	if !contentChanged && !cursorChanged {
-		return EmittedFrame{Rows: e.lastRows}
+		return EmittedFrame{Rows: e.lastRows, ScrollbackLen: e.vt.ScrollbackLen()}
 	}
 
 	if contentChanged {
@@ -317,7 +321,7 @@ func (e *Emulator) GetScreen() EmittedFrame {
 	for y := range damage {
 		damage[y] = LineDamage{Row: y, X1: 0, X2: e.width, Reason: reason}
 	}
-	return EmittedFrame{Rows: e.lastRows, Damage: damage}
+	return EmittedFrame{Rows: e.lastRows, Damage: damage, ScrollbackLen: e.vt.ScrollbackLen()}
 }
 
 // splitIntoRows splits the rendered output into individual rows and pads to width

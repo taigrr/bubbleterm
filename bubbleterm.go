@@ -30,8 +30,8 @@ type Model struct {
 	// scrollOffset is how many lines the view is scrolled back into the
 	// scrollback history; 0 means the live screen is shown.
 	scrollOffset int
-	// scrollbackLen is the length last measure against scrollOffset 
-	// used to keep a scrolled view anchored when new output arrives.
+	// scrollbackLen is the scrollback length scrollOffset was last measured
+	// against, used to keep a scrolled view anchored when new output arrives.
 	scrollbackLen int
 }
 
@@ -138,12 +138,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.focused || msg.Content == "" {
 			return m, nil
 		}
+		m.ResetScroll()
 		return m, sendPaste(m.emulator, msg.Content)
 
 	case tea.MouseClickMsg:
 		if !m.focused {
 			return m, nil
 		}
+		m.ResetScroll()
 		// Send mouse click to terminal
 		return m, sendMouseEvent(m.emulator, msg.Mouse().X, msg.Mouse().Y, int(msg.Mouse().Button), true)
 
@@ -177,6 +179,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Handle translated mouse events with proper coordinates
 		switch originalMsg := msg.OriginalMsg.(type) {
 		case tea.MouseClickMsg:
+			m.ResetScroll()
 			return m, sendMouseEvent(m.emulator, msg.X, msg.Y, int(originalMsg.Mouse().Button), true)
 		case tea.MouseReleaseMsg:
 			return m, sendMouseEvent(m.emulator, msg.X, msg.Y, int(originalMsg.Mouse().Button), false)
@@ -281,6 +284,7 @@ func (m *Model) SendInput(input string) tea.Cmd {
 // Paste sends text to the terminal as a paste, wrapping it in bracketed paste
 // sequences when the running program has enabled bracketed paste mode.
 func (m *Model) Paste(text string) tea.Cmd {
+	m.ResetScroll()
 	return sendPaste(m.emulator, text)
 }
 
@@ -322,7 +326,7 @@ func (m *Model) setScrollOffset(offset int) {
 	if offset <= 0 && m.scrollOffset == 0 {
 		return // already live; skip locking the emulator
 	}
-	sbLen := m.emulator.ScrollbackLen()
+	sbLen := m.frame.ScrollbackLen
 	if m.emulator.IsAltScreen() {
 		offset = 0
 	}
@@ -366,7 +370,7 @@ func (m *Model) anchorScroll() {
 	if m.scrollOffset == 0 {
 		return
 	}
-	sbLen := m.emulator.ScrollbackLen()
+	sbLen := m.frame.ScrollbackLen
 	if m.emulator.IsAltScreen() {
 		m.scrollOffset = 0
 	} else if grown := sbLen - m.scrollbackLen; grown > 0 {
@@ -386,10 +390,13 @@ func (m *Model) refreshView() {
 		return
 	}
 
-	sbLen := m.emulator.ScrollbackLen()
+	// Index the history against the scrollback length captured with the
+	// frame, so lines pushed after the frame was rendered are not shown twice
+	// (once from the scrollback and again from the stale frame rows).
+	sbLen := m.frame.ScrollbackLen
 	m.scrollOffset = min(m.scrollOffset, sbLen)
 	top := sbLen - m.scrollOffset
-	rows := m.emulator.ScrollbackRows(top, top+m.height)
+	rows := m.emulator.ScrollbackRows(top, min(top+m.height, sbLen))
 	if remaining := m.height - len(rows); remaining > 0 {
 		rows = append(rows, m.frame.Rows[:min(remaining, len(m.frame.Rows))]...)
 	}
