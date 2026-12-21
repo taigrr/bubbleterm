@@ -75,6 +75,8 @@ type Emulator struct {
 	// inputMu serializes user input writes (Write, SendKey, Paste) to the
 	// child so a multi-chunk paste cannot be interleaved with keystrokes. It
 	// is separate from mu so a blocked write never stalls the output loop.
+	// Terminal replies and mouse reports from responseLoop deliberately do
+	// not take it: blocking them behind a paste would stall ptyReadLoop.
 	inputMu sync.Mutex
 
 	// Process tracking
@@ -654,20 +656,21 @@ func (e *Emulator) SendKey(key string) error {
 // inject keystrokes. The write to the child happens outside the emulator lock
 // so a large paste cannot deadlock against the output read loop.
 func (e *Emulator) Paste(text string) error {
-	e.mu.RLock()
-	bracketed := e.bracketedPaste
-	e.mu.RUnlock()
+	e.inputMu.Lock()
+	defer e.inputMu.Unlock()
 
 	dst := e.inputWriter()
 	if dst == nil {
 		return ErrPTYNotInitialized
 	}
 
+	e.mu.RLock()
+	bracketed := e.bracketedPaste
+	e.mu.RUnlock()
+
 	if bracketed {
 		text = ansi.BracketedPasteStart + stripPasteEnd(text) + ansi.BracketedPasteEnd
 	}
-	e.inputMu.Lock()
-	defer e.inputMu.Unlock()
 	n, err := io.WriteString(dst, text)
 	if err == nil && n < len(text) {
 		return io.ErrShortWrite
