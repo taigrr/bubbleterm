@@ -11,9 +11,9 @@ import (
 	"sync"
 	"syscall"
 
+	vt "charm.land/cvt"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 	"github.com/google/uuid"
 )
@@ -101,23 +101,31 @@ type Emulator struct {
 	// via vt EnableMode/DisableMode callbacks. Like the cursor fields above,
 	// it is only written inside e.vt.Write under e.mu.Lock.
 	mouseModes map[ansi.DECMode]struct{}
+
+	// bracketedPaste mirrors DEC private mode 2004, tracked via vt mode
+	// callbacks under the same locking rules as the cursor fields above.
+	bracketedPaste bool
 }
 
 // isMouseTrackingMode reports whether mode is one of the DEC private modes
 // that make the terminal report mouse events to the application. The list
 // matches the modes charmbracelet/x/vt consults in SendMouse.
 func isMouseTrackingMode(mode ansi.Mode) (ansi.DECMode, bool) {
-	m, ok := mode.(ansi.DECMode)
+	decMode, ok := mode.(ansi.DECMode)
 	if !ok {
 		return 0, false
 	}
-	switch m {
+	switch decMode {
 	case ansi.ModeMouseX10, ansi.ModeMouseNormal, ansi.ModeMouseHighlight,
 		ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent:
-		return m, true
+		return decMode, true
 	}
 	return 0, false
 }
+
+// c1PasteEnd is the 8-bit C1 (CSI = 0x9b) form of the bracketed paste end
+// marker, which some applications also honour.
+const c1PasteEnd = "\x9b201~"
 
 // EmittedFrame represents a rendered frame from the terminal.
 type EmittedFrame struct {
@@ -149,13 +157,19 @@ func newEmulator(cols, rows int) *Emulator {
 		},
 		CursorColor: func(c color.Color) { e.cursorColor = c },
 		EnableMode: func(mode ansi.Mode) {
-			if m, ok := isMouseTrackingMode(mode); ok {
-				e.mouseModes[m] = struct{}{}
+			if decMode, ok := isMouseTrackingMode(mode); ok {
+				e.mouseModes[decMode] = struct{}{}
+			}
+			if mode == ansi.ModeBracketedPaste {
+				e.bracketedPaste = true
 			}
 		},
 		DisableMode: func(mode ansi.Mode) {
-			if m, ok := isMouseTrackingMode(mode); ok {
-				delete(e.mouseModes, m)
+			if decMode, ok := isMouseTrackingMode(mode); ok {
+				delete(e.mouseModes, decMode)
+			}
+			if mode == ansi.ModeBracketedPaste {
+				e.bracketedPaste = false
 			}
 		},
 	})
@@ -591,6 +605,46 @@ func (e *Emulator) Write(data []byte) (int, error) {
 func (e *Emulator) SendKey(key string) error {
 	_, err := e.Write([]byte(key))
 	return err
+}
+
+// Paste sends pasted text to the terminal, wrapping it in ESC[200~ / ESC[201~
+// when the child process has enabled bracketed paste mode (DEC private mode
+// 2004). Any paste-end sequence embedded in the text (7-bit or 8-bit C1 form)
+// is stripped first so pasted content cannot terminate the bracket early and
+// inject keystrokes. The write to the child happens outside the emulator lock
+// so a large paste cannot deadlock against the output read loop.
+func (e *Emulator) Paste(text string) error {
+	e.mu.RLock()
+	bracketed := e.bracketedPaste
+	var dst io.Writer
+	if e.isPipe {
+		if e.writer != nil {
+			dst = e.writer
+		}
+	} else if e.pty != nil {
+		dst = e.pty
+	}
+	e.mu.RUnlock()
+
+	if dst == nil {
+		return ErrPTYNotInitialized
+	}
+
+	if bracketed {
+		text = ansi.BracketedPasteStart + stripPasteEnd(text) + ansi.BracketedPasteEnd
+	}
+	_, err := io.WriteString(dst, text)
+	return err
+}
+
+// stripPasteEnd removes every bracketed paste end marker from text, repeating
+// until none remain so that nested markers cannot reassemble after a pass.
+func stripPasteEnd(text string) string {
+	for strings.Contains(text, ansi.BracketedPasteEnd) || strings.Contains(text, c1PasteEnd) {
+		text = strings.ReplaceAll(text, ansi.BracketedPasteEnd, "")
+		text = strings.ReplaceAll(text, c1PasteEnd, "")
+	}
+	return text
 }
 
 // SendMouse sends a mouse event to the terminal in SGR format
