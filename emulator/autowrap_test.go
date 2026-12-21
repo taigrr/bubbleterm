@@ -1,12 +1,16 @@
 package emulator
 
 import (
-	"strings"
+	"fmt"
+	"reflect"
 	"testing"
-	"time"
 )
 
 func TestPipeAutoWrap(t *testing.T) {
+	const (
+		cols = 5
+		rows = 2
+	)
 	for _, test := range []struct {
 		name   string
 		output string
@@ -45,36 +49,20 @@ func TestPipeAutoWrap(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			emulator, err := NewFromPipes(5, 2, strings.NewReader(test.output), &testWriter{})
-			if err != nil {
-				t.Fatalf("NewFromPipes: %v", err)
-			}
-			defer emulator.Close()
+			terminal, output := newPipeTestEmulator(t, cols, rows)
+			writePipeOutput(t, output, test.output)
 
 			// Both cursor and cells must reflect the final byte, not an
 			// intermediate state from the asynchronous output reader.
-			deadline := time.Now().Add(2 * time.Second)
-			for {
-				cells := emulator.GetCells()
-				rows := make([]string, len(cells))
-				for row := range cells {
-					for _, cell := range cells[row] {
-						if cell.Content == "" {
-							rows[row] += " "
-						} else {
-							rows[row] += cell.Content
-						}
-					}
-				}
-				cursor, _ := emulator.Cursor()
-				if strings.Join(rows, "\n") == strings.Join(test.rows, "\n") && cursor == test.cursor {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("rows = %q, cursor = %+v; want %q, %+v", rows, cursor, test.rows, test.cursor)
-				}
-				time.Sleep(time.Millisecond)
-			}
+			var screenRows []string
+			var cursor Pos
+			waitForEmulator(t, terminal, func() bool {
+				screenRows = cellRowText(terminal.GetCells())
+				cursor, _ = terminal.Cursor()
+				return reflect.DeepEqual(screenRows, test.rows) && cursor == test.cursor
+			}, func() string {
+				return fmt.Sprintf("rows = %q, cursor = %+v; want %q, %+v", screenRows, cursor, test.rows, test.cursor)
+			})
 		})
 	}
 }
