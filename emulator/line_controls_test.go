@@ -1,14 +1,17 @@
 package emulator
 
 import (
-	"io"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestPipeLineControls(t *testing.T) {
+	const (
+		cols = 8
+		rows = 3
+	)
 	tests := []struct {
 		name   string
 		output string
@@ -24,46 +27,21 @@ func TestPipeLineControls(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			reader, writer := io.Pipe()
-			defer reader.Close()
-			defer writer.Close()
-			terminal, err := NewFromPipes(8, 3, reader, &testWriter{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer terminal.Close()
-			if _, err := io.WriteString(writer, test.output); err != nil {
-				t.Fatal(err)
-			}
+			terminal, output := newPipeTestEmulator(t, cols, rows)
+			writePipeOutput(t, output, test.output)
 
-			// Pipe writes can return before the read loop applies the bytes.
-			// Poll copied cells, not CellAt's live pointers, to avoid races.
-			deadline := time.Now().Add(2 * time.Second)
-			var rows []string
+			var screenRows []string
 			var cursor Pos
-			for {
-				cells := terminal.GetCells()
-				rows = make([]string, len(cells))
-				for rowIndex, row := range cells {
-					var text strings.Builder
-					for _, cell := range row {
-						if cell.Content == "" {
-							text.WriteByte(' ')
-						} else {
-							text.WriteString(cell.Content)
-						}
-					}
-					rows[rowIndex] = strings.TrimRight(text.String(), " ")
+			waitForEmulator(t, terminal, func() bool {
+				screenRows = cellRowText(terminal.GetCells())
+				for rowIndex, row := range screenRows {
+					screenRows[rowIndex] = strings.TrimRight(row, " ")
 				}
 				cursor, _ = terminal.Cursor()
-				if reflect.DeepEqual(rows, test.rows) && cursor == test.cursor {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("rows = %q, cursor = %+v; want %q, %+v", rows, cursor, test.rows, test.cursor)
-				}
-				time.Sleep(time.Millisecond)
-			}
+				return reflect.DeepEqual(screenRows, test.rows) && cursor == test.cursor
+			}, func() string {
+				return fmt.Sprintf("rows = %q, cursor = %+v; want %q, %+v", screenRows, cursor, test.rows, test.cursor)
+			})
 		})
 	}
 }
