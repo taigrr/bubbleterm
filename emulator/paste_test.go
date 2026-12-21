@@ -20,6 +20,8 @@ func TestStripPasteEnd(t *testing.T) {
 		{"c1", "a\x9b201~b", "ab"},
 		{"nested", "a\x1b[20\x1b[201~1~b", "ab"},
 		{"mixed nested", "a\x1b[20\x9b201~1~b", "ab"},
+		{"utf8 continuation byte", "ě201~", "ě201~"},
+		{"utf8 then c1", "ě\x9b201~x", "ěx"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

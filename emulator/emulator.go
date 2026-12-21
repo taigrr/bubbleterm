@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unicode/utf8"
 
 	vt "charm.land/cvt"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -70,6 +71,11 @@ type Emulator struct {
 	isPipe bool
 
 	closeOnce sync.Once
+
+	// inputMu serializes user input writes (Write, SendKey, Paste) to the
+	// child so a multi-chunk paste cannot be interleaved with keystrokes. It
+	// is separate from mu so a blocked write never stalls the output loop.
+	inputMu sync.Mutex
 
 	// Process tracking
 	cmd           *exec.Cmd
@@ -603,21 +609,32 @@ func (e *Emulator) monitorProcess() {
 
 // Write sends data to the PTY or pipe (keyboard input)
 func (e *Emulator) Write(data []byte) (int, error) {
+	dst := e.inputWriter()
+	if dst == nil {
+		return 0, ErrPTYNotInitialized
+	}
+
+	e.inputMu.Lock()
+	defer e.inputMu.Unlock()
+	return dst.Write(data)
+}
+
+// inputWriter returns the child's stdin (PTY master or pipe writer), or nil
+// if the emulator has none.
+func (e *Emulator) inputWriter() io.Writer {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	if e.isPipe {
-		if e.writer == nil {
-			return 0, ErrPTYNotInitialized
+		if e.writer != nil {
+			return e.writer
 		}
-		return e.writer.Write(data)
+		return nil
 	}
-
-	if e.pty == nil {
-		return 0, ErrPTYNotInitialized
+	if e.pty != nil {
+		return e.pty
 	}
-
-	return e.pty.Write(data)
+	return nil
 }
 
 // SendKey sends a key event to the terminal.
@@ -639,16 +656,9 @@ func (e *Emulator) SendKey(key string) error {
 func (e *Emulator) Paste(text string) error {
 	e.mu.RLock()
 	bracketed := e.bracketedPaste
-	var dst io.Writer
-	if e.isPipe {
-		if e.writer != nil {
-			dst = e.writer
-		}
-	} else if e.pty != nil {
-		dst = e.pty
-	}
 	e.mu.RUnlock()
 
+	dst := e.inputWriter()
 	if dst == nil {
 		return ErrPTYNotInitialized
 	}
@@ -656,18 +666,46 @@ func (e *Emulator) Paste(text string) error {
 	if bracketed {
 		text = ansi.BracketedPasteStart + stripPasteEnd(text) + ansi.BracketedPasteEnd
 	}
-	_, err := io.WriteString(dst, text)
+	e.inputMu.Lock()
+	defer e.inputMu.Unlock()
+	n, err := io.WriteString(dst, text)
+	if err == nil && n < len(text) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
 // stripPasteEnd removes every bracketed paste end marker from text, repeating
 // until none remain so that nested markers cannot reassemble after a pass.
 func stripPasteEnd(text string) string {
-	for strings.Contains(text, ansi.BracketedPasteEnd) || strings.Contains(text, c1PasteEnd) {
-		text = strings.ReplaceAll(text, ansi.BracketedPasteEnd, "")
-		text = strings.ReplaceAll(text, c1PasteEnd, "")
+	for {
+		stripped := stripC1PasteEnd(strings.ReplaceAll(text, ansi.BracketedPasteEnd, ""))
+		if stripped == text {
+			return text
+		}
+		text = stripped
 	}
-	return text
+}
+
+// stripC1PasteEnd removes 8-bit C1 paste-end markers, but only where the 0x9b
+// byte stands alone. Inside valid UTF-8, 0x9b is a continuation byte (e.g. the
+// second byte of "ě") and must be left intact.
+func stripC1PasteEnd(text string) string {
+	if !strings.Contains(text, c1PasteEnd) {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for idx := 0; idx < len(text); {
+		r, size := utf8.DecodeRuneInString(text[idx:])
+		if r == utf8.RuneError && size == 1 && strings.HasPrefix(text[idx:], c1PasteEnd) {
+			idx += len(c1PasteEnd)
+			continue
+		}
+		out.WriteString(text[idx : idx+size])
+		idx += size
+	}
+	return out.String()
 }
 
 // SendMouse sends a mouse event to the terminal in SGR format
@@ -804,9 +842,12 @@ func (e *Emulator) responseLoop() {
 		default:
 		}
 		n, err := e.vt.Read(buf)
+		// After a write failure (child closed stdin, EIO) keep draining and
+		// discarding replies: returning would leave vt.Write blocked on the
+		// unread pipe while ptyReadLoop holds e.mu, hanging every reader.
 		if n > 0 && dst != nil {
 			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
-				return
+				dst = nil
 			}
 		}
 		if err != nil {
