@@ -1,33 +1,21 @@
 package emulator
 
 import (
-	"io"
+	"fmt"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/charmbracelet/x/ansi"
 )
 
-// originModeReader signals EOF only after the preceding output has been
-// processed, so assertions do not race the asynchronous pipe read loop.
-type originModeReader struct {
-	*strings.Reader
-	done chan struct{}
-}
-
-func (reader *originModeReader) Read(data []byte) (int, error) {
-	count, err := reader.Reader.Read(data)
-	if err == io.EOF {
-		close(reader.done)
-	}
-	return count, err
-}
-
-// Mode toggles are followed by explicit CUP where homing is needed: the
-// pinned VT dependency does not home automatically on DECOM changes.
+// Mode toggles are followed by explicit CUP where homing is needed: xterm homes
+// the cursor when DECOM changes, but the upstream cvt emulator does not.
 func TestPipeOriginMode(t *testing.T) {
-	const margins = "\x1b[2;4r"
+	const (
+		cols   = 10
+		rows   = 5
+		marker = "X"
+		// margins sets the scrolling region to rows 2 through 4 (one-based).
+		margins = "\x1b[2;4r"
+	)
 	tests := []struct {
 		name        string
 		output      string
@@ -44,37 +32,30 @@ func TestPipeOriginMode(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			// A visible marker verifies both cursor addressing and rendered output.
-			reader := &originModeReader{Reader: strings.NewReader(test.output + "X"), done: make(chan struct{})}
-			terminal, err := NewFromPipes(10, 5, reader, &testWriter{})
-			if err != nil {
-				t.Fatal(err)
+			terminal, output := newPipeTestEmulator(t, cols, rows)
+			// A visible marker verifies both cursor addressing and rendered output,
+			// and waiting for it synchronizes with the asynchronous read loop.
+			writePipeOutput(t, output, test.output+marker)
+			wantRows := make([]string, rows)
+			for row := range wantRows {
+				wantRows[row] = strings.Repeat(" ", cols)
 			}
-			defer terminal.Close()
-			select {
-			case <-reader.done:
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out processing terminal output")
-			}
-			position, visible := terminal.Cursor()
-			if position.X != test.column+1 || position.Y != test.row || !visible {
-				t.Errorf("cursor = (%d,%d), visible=%v; want (%d,%d), visible=true", position.X, position.Y, visible, test.column+1, test.row)
-			}
-			frame := terminal.GetScreen()
-			if len(frame.Rows) != 5 {
-				t.Fatalf("screen has %d rows, want 5", len(frame.Rows))
-			}
-			for row, rendered := range frame.Rows {
-				want := strings.Repeat(" ", 10)
-				if row == test.row {
-					want = want[:test.column] + "X" + want[test.column+1:]
-				}
-				if got := ansi.Strip(rendered); got != want {
-					t.Errorf("row %d = %q, want %q", row, got, want)
+			wantRows[test.row] = wantRows[test.row][:test.column] + marker + wantRows[test.row][test.column+len(marker):]
+
+			var screenRows []string
+			waitForEmulator(t, terminal, func() bool {
+				screenRows = cellRowText(terminal.GetCells())
+				return strings.Contains(strings.Join(screenRows, ""), marker)
+			}, func() string { return fmt.Sprintf("rows = %q", screenRows) })
+
+			for row := range wantRows {
+				if screenRows[row] != wantRows[row] {
+					t.Errorf("row %d = %q, want %q", row, screenRows[row], wantRows[row])
 				}
 			}
-			if cell := terminal.CellAt(test.column, test.row); cell == nil || cell.Content != "X" {
-				t.Errorf("marker cell = %v, want X", cell)
+			wantCursor := Pos{X: test.column + len(marker), Y: test.row}
+			if position, visible := terminal.Cursor(); position != wantCursor || !visible {
+				t.Errorf("cursor = %v, visible=%v; want %v, visible=true", position, visible, wantCursor)
 			}
 		})
 	}
