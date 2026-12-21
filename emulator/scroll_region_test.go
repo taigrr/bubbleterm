@@ -24,19 +24,10 @@ func TestScrollRegionPreservesOutsideRows(t *testing.T) {
 			const width, height = 8, 5
 			emulator := newEmulator(width, height)
 			t.Cleanup(func() { _ = emulator.vt.Close() })
-			write := func(sequence string) {
-				t.Helper()
-				emulator.mu.Lock()
-				defer emulator.mu.Unlock()
-				if _, err := emulator.vt.Write([]byte(sequence)); err != nil {
-					t.Fatal(err)
-				}
-				emulator.markDamaged()
-			}
-			write("TOP\r\nONE\r\nTWO\r\nTHREE\r\nBOTTOM\x1b[2;4r")
+			writeOutput(t, emulator, "TOP\r\nONE\r\nTWO\r\nTHREE\r\nBOTTOM\x1b[2;4r")
 			before := emulator.GetScreen()
 			snapshot := append([]string(nil), before.Rows...)
-			write(test.sequence)
+			writeOutput(t, emulator, test.sequence)
 			frame := emulator.GetScreen()
 			if len(frame.Rows) != height {
 				t.Fatalf("row count = %d, want %d", len(frame.Rows), height)
@@ -58,7 +49,7 @@ func TestScrollRegionPreservesOutsideRows(t *testing.T) {
 				t.Error("unchanged frame was not cached")
 			}
 			// Resetting margins must restore scrolling across the whole screen.
-			write("\x1b[r\x1b[5;1H\x1bD")
+			writeOutput(t, emulator, "\x1b[r\x1b[5;1H\x1bD")
 			reset := emulator.GetScreen()
 			if got := ansi.Strip(reset.Rows[3]); got != "BOTTOM  " {
 				t.Errorf("reset margins: row 3 = %q", got)
