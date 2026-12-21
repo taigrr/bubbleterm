@@ -94,7 +94,15 @@ type Emulator struct {
 	cursorStyle  vt.CursorStyle
 	cursorSteady bool // true = not blinking; zero value (false) = blinking, matching DEC default
 	cursorColor  color.Color
+
+	// bracketedPaste mirrors DEC private mode 2004, tracked via vt mode
+	// callbacks under the same locking rules as the cursor fields above.
+	bracketedPaste bool
 }
+
+// c1PasteEnd is the 8-bit C1 (CSI = 0x9b) form of the bracketed paste end
+// marker, which some applications also honour.
+const c1PasteEnd = "\x9b201~"
 
 // EmittedFrame represents a rendered frame from the terminal.
 type EmittedFrame struct {
@@ -123,6 +131,16 @@ func newEmulator(cols, rows int) *Emulator {
 			e.cursorSteady = steady
 		},
 		CursorColor: func(c color.Color) { e.cursorColor = c },
+		EnableMode: func(mode ansi.Mode) {
+			if mode == ansi.ModeBracketedPaste {
+				e.bracketedPaste = true
+			}
+		},
+		DisableMode: func(mode ansi.Mode) {
+			if mode == ansi.ModeBracketedPaste {
+				e.bracketedPaste = false
+			}
+		},
 	})
 	return e
 }
@@ -467,27 +485,44 @@ func (e *Emulator) SendKey(key string) error {
 	return err
 }
 
-// Paste sends pasted text to the terminal. The underlying vt emulator wraps
-// it in ESC[200~ / ESC[201~ when the child process has enabled bracketed paste
-// mode (DEC private mode 2004). Any paste-end sequence embedded in the text is
-// stripped first so pasted content cannot terminate the bracket early and
-// inject keystrokes.
+// Paste sends pasted text to the terminal, wrapping it in ESC[200~ / ESC[201~
+// when the child process has enabled bracketed paste mode (DEC private mode
+// 2004). Any paste-end sequence embedded in the text (7-bit or 8-bit C1 form)
+// is stripped first so pasted content cannot terminate the bracket early and
+// inject keystrokes. The write to the child happens outside the emulator lock
+// so a large paste cannot deadlock against the output read loop.
 func (e *Emulator) Paste(text string) error {
-	for strings.Contains(text, ansi.BracketedPasteEnd) {
-		text = strings.ReplaceAll(text, ansi.BracketedPasteEnd, "")
+	e.mu.RLock()
+	bracketed := e.bracketedPaste
+	var dst io.Writer
+	if e.isPipe {
+		if e.writer != nil {
+			dst = e.writer
+		}
+	} else if e.pty != nil {
+		dst = e.pty
 	}
+	e.mu.RUnlock()
 
-	// vt reads its mode table during Paste and mutates it in ptyReadLoop, so
-	// take the write lock (same as SendMouse).
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if (e.isPipe && e.writer == nil) || (!e.isPipe && e.pty == nil) {
+	if dst == nil {
 		return ErrPTYNotInitialized
 	}
 
-	e.vt.Paste(text)
-	return nil
+	if bracketed {
+		text = ansi.BracketedPasteStart + stripPasteEnd(text) + ansi.BracketedPasteEnd
+	}
+	_, err := io.WriteString(dst, text)
+	return err
+}
+
+// stripPasteEnd removes every bracketed paste end marker from text, repeating
+// until none remain so that nested markers cannot reassemble after a pass.
+func stripPasteEnd(text string) string {
+	for strings.Contains(text, ansi.BracketedPasteEnd) || strings.Contains(text, c1PasteEnd) {
+		text = strings.ReplaceAll(text, ansi.BracketedPasteEnd, "")
+		text = strings.ReplaceAll(text, c1PasteEnd, "")
+	}
+	return text
 }
 
 // SendMouse sends a mouse event to the terminal in SGR format

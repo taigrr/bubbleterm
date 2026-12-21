@@ -952,8 +952,8 @@ func sendPasteMsg(t *testing.T, content, want string, enable bool) string {
 	}
 	defer model.Close()
 	defer outW.Close()
-	
-	if enable {	
+
+	if enable {
 		// Enable the mode, then print a marker so we know the emulator has
 		// processed the DECSET before pasting.
 		if _, err := outW.Write(fmt.Append([]byte(ansi.SetModeBracketedPaste), "ready")); err != nil {
