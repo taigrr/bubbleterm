@@ -26,7 +26,18 @@ type Model struct {
 	frame      emulator.EmittedFrame
 	cachedView string // Cache the rendered view string
 	autoPoll   bool   // Whether to automatically poll for updates
+
+	// scrollOffset is how many lines the view is scrolled back into the
+	// scrollback history; 0 means the live screen is shown.
+	scrollOffset int
+	// scrollbackLen is the scrollback length scrollOffset was last measured
+	// against, used to keep a scrolled view anchored when new output arrives.
+	scrollbackLen int
 }
+
+// wheelScrollLines is how many lines one mouse wheel notch scrolls the
+// scrollback history.
+const wheelScrollLines = 3
 
 // New creates a new terminal bubble with the specified dimensions
 func New(width, height int) (*Model, error) {
@@ -117,13 +128,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Convert bubbletea key events to terminal input
 		input := keyToTerminalInput(msg)
 		if input != "" {
+			// Typing returns the view to the live screen, as in a regular
+			// terminal emulator.
+			m.ResetScroll()
 			return m, sendInput(m.emulator, input)
 		}
+
+	case tea.PasteMsg:
+		if !m.focused || msg.Content == "" {
+			return m, nil
+		}
+		m.ResetScroll()
+		return m, sendPaste(m.emulator, msg.Content)
 
 	case tea.MouseClickMsg:
 		if !m.focused {
 			return m, nil
 		}
+		m.ResetScroll()
 		// Send mouse click to terminal
 		return m, sendMouseEvent(m.emulator, msg.Mouse().X, msg.Mouse().Y, int(msg.Mouse().Button), true)
 
@@ -145,7 +167,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.focused {
 			return m, nil
 		}
-		return m, sendMouseWheel(m.emulator, msg.Mouse().X, msg.Mouse().Y, int(msg.Mouse().Button))
+		return m, m.handleMouseWheel(msg.Mouse().X, msg.Mouse().Y, msg.Mouse().Button)
 
 	case translatedMouseMsg:
 		if !m.focused {
@@ -157,13 +179,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Handle translated mouse events with proper coordinates
 		switch originalMsg := msg.OriginalMsg.(type) {
 		case tea.MouseClickMsg:
+			m.ResetScroll()
 			return m, sendMouseEvent(m.emulator, msg.X, msg.Y, int(originalMsg.Mouse().Button), true)
 		case tea.MouseReleaseMsg:
 			return m, sendMouseEvent(m.emulator, msg.X, msg.Y, int(originalMsg.Mouse().Button), false)
 		case tea.MouseMotionMsg:
 			return m, sendMouseEvent(m.emulator, msg.X, msg.Y, -1, false)
 		case tea.MouseWheelMsg:
-			return m, sendMouseWheel(m.emulator, msg.X, msg.Y, int(originalMsg.Mouse().Button))
+			return m, m.handleMouseWheel(msg.X, msg.Y, originalMsg.Mouse().Button)
 		}
 
 	case tea.WindowSizeMsg:
@@ -171,6 +194,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Width != m.width || msg.Height != m.height {
 			m.width = msg.Width
 			m.height = msg.Height
+			m.ResetScroll()
 			return m, resizeTerminal(m.emulator, msg.Width, msg.Height)
 		}
 
@@ -186,7 +210,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.frame = msg.Frame
-		m.cachedView = strings.Join(m.frame.Rows, "\n")
+		m.anchorScroll()
+		m.refreshView()
 		if m.autoPoll {
 			return m, pollTerminal(m.emulator)
 		}
@@ -252,14 +277,141 @@ func (m *Model) StartCommand(cmd *exec.Cmd) tea.Cmd {
 
 // SendInput sends input to the terminal
 func (m *Model) SendInput(input string) tea.Cmd {
+	m.ResetScroll()
 	return sendInput(m.emulator, input)
+}
+
+// Paste sends text to the terminal as a paste, wrapping it in bracketed paste
+// sequences when the running program has enabled bracketed paste mode.
+func (m *Model) Paste(text string) tea.Cmd {
+	m.ResetScroll()
+	return sendPaste(m.emulator, text)
 }
 
 // Resize changes the terminal dimensions
 func (m *Model) Resize(width, height int) tea.Cmd {
 	m.width = width
 	m.height = height
+	m.ResetScroll()
 	return resizeTerminal(m.emulator, width, height)
+}
+
+// ScrollOffset returns how many lines the view is scrolled back into the
+// scrollback history. 0 means the live screen is shown; hosts can use a
+// non-zero value to display a "scrolled" indicator.
+func (m *Model) ScrollOffset() int {
+	return m.scrollOffset
+}
+
+// ScrollUp scrolls the view n lines back into the scrollback history,
+// clamped to the available history. It has no effect while the terminal is
+// on the alternate screen, which has no scrollback.
+func (m *Model) ScrollUp(n int) {
+	m.setScrollOffset(m.scrollOffset + n)
+}
+
+// ScrollDown scrolls the view n lines towards the live screen.
+func (m *Model) ScrollDown(n int) {
+	m.setScrollOffset(m.scrollOffset - n)
+}
+
+// ResetScroll returns the view to the live screen.
+func (m *Model) ResetScroll() {
+	m.setScrollOffset(0)
+}
+
+// setScrollOffset clamps offset to [0, ScrollbackLen()] and refreshes the
+// cached view if it changed.
+func (m *Model) setScrollOffset(offset int) {
+	if offset <= 0 && m.scrollOffset == 0 {
+		return // already live; skip locking the emulator
+	}
+	sbLen := m.frame.ScrollbackLen
+	if m.emulator.IsAltScreen() {
+		offset = 0
+	}
+	offset = max(0, min(offset, sbLen))
+	// The new offset is relative to the current scrollback, so record its
+	// length as the anchor baseline for subsequent output.
+	m.scrollbackLen = sbLen
+	if offset == m.scrollOffset {
+		return
+	}
+	m.scrollOffset = offset
+	m.refreshView()
+}
+
+// handleMouseWheel either forwards a wheel event to the running application
+// or scrolls the scrollback history. Applications that enabled mouse
+// tracking, or that run on the alternate screen (vim, less, htop), receive
+// the event; otherwise vertical wheel events scroll the history.
+func (m *Model) handleMouseWheel(x, y int, button tea.MouseButton) tea.Cmd {
+	// Once scrolled back, keep the wheel on the history even if the program
+	// enabled mouse reporting meanwhile, so the user can scroll back down.
+	if (m.emulator.MouseReportingEnabled() && m.scrollOffset == 0) || m.emulator.IsAltScreen() {
+		return sendMouseWheel(m.emulator, x, y, int(button))
+	}
+	switch button {
+	case tea.MouseWheelUp:
+		m.ScrollUp(wheelScrollLines)
+		return nil
+	case tea.MouseWheelDown:
+		m.ScrollDown(wheelScrollLines)
+		return nil
+	}
+	return sendMouseWheel(m.emulator, x, y, int(button))
+}
+
+// anchorScroll keeps a scrolled-back view on the same content when new
+// output arrives: lines pushed into the scrollback since the last refresh
+// grow scrollOffset by the same amount, so the view does not follow the
+// output. Once the scrollback reaches its maximum size the oldest lines are
+// dropped and the anchor can no longer be preserved exactly. Switching to the
+// alternate screen, which has no scrollback, returns the view to live.
+func (m *Model) anchorScroll() {
+	if m.scrollOffset == 0 {
+		return
+	}
+	sbLen := m.frame.ScrollbackLen
+	if m.emulator.IsAltScreen() {
+		m.scrollOffset = 0
+	} else if grown := sbLen - m.scrollbackLen; grown > 0 {
+		m.scrollOffset += grown
+	}
+	m.scrollOffset = min(m.scrollOffset, sbLen)
+	m.scrollbackLen = sbLen
+}
+
+// refreshView rebuilds cachedView from the latest frame and, when scrolled
+// back, from the scrollback history. The visible window is taken from the
+// virtual buffer formed by the scrollback followed by the live screen rows,
+// starting scrollOffset lines above the top of the live screen.
+func (m *Model) refreshView() {
+	if m.scrollOffset == 0 {
+		m.cachedView = strings.Join(m.frame.Rows, "\n")
+		return
+	}
+
+	// Index the history against the scrollback length captured with the
+	// frame, so lines pushed after the frame was rendered are not shown twice
+	// (once from the scrollback and again from the stale frame rows).
+	// The live length can only be smaller after the history was cleared or
+	// shrunk, in which case the frame's indices no longer exist.
+	sbLen := min(m.frame.ScrollbackLen, m.emulator.ScrollbackLen())
+	m.scrollOffset = min(m.scrollOffset, sbLen)
+	if m.scrollOffset == 0 {
+		m.cachedView = strings.Join(m.frame.Rows, "\n")
+		return
+	}
+	// Use the frame's height so a resize that has not produced a new frame
+	// yet cannot mix row counts.
+	height := len(m.frame.Rows)
+	top := sbLen - m.scrollOffset
+	rows := m.emulator.ScrollbackRows(top, min(top+height, sbLen))
+	if remaining := height - len(rows); remaining > 0 {
+		rows = append(rows, m.frame.Rows[:min(remaining, len(m.frame.Rows))]...)
+	}
+	m.cachedView = strings.Join(rows, "\n")
 }
 
 // GetEmulator returns the underlying emulator (for process monitoring)

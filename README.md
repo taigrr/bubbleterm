@@ -196,6 +196,10 @@ focused := terminal.Focused()
 // Manual input sending
 terminal.SendInput("ls\n")
 
+// Paste text (wrapped in bracketed paste sequences when the program enabled
+// mode 2004). tea.PasteMsg is forwarded automatically by Update.
+terminal.Paste("echo hello\n")
+
 // Process monitoring
 if terminal.GetEmulator().IsProcessExited() {
     // Handle process exit
@@ -204,6 +208,38 @@ if terminal.GetEmulator().IsProcessExited() {
 // Auto-polling control (for custom update loops)
 terminal.SetAutoPoll(false)
 cmd := terminal.UpdateTerminal() // Manual poll
+```
+
+### Scrollback
+
+Lines that scroll off the top of the main screen are kept in a scrollback
+buffer (10,000 lines by default). The mouse wheel scrolls through it
+automatically, unless the running program enabled mouse reporting or is on
+the alternate screen (vim, less, htop), in which case the wheel is forwarded
+to the program. Any key press, paste or click returns the view to the live
+screen; new output does not move a scrolled-back view (until the scrollback
+reaches its size limit and the oldest lines start being dropped).
+
+```go
+// Scroll programmatically (e.g. bind to shift+pgup / shift+pgdown)
+terminal.ScrollUp(10)
+terminal.ScrollDown(10)
+terminal.ResetScroll()
+
+// Show a "scrolled" indicator
+if terminal.ScrollOffset() > 0 {
+    // ...
+}
+
+// Emulator-level access
+emu := terminal.GetEmulator()
+n := emu.ScrollbackLen()           // lines in history, 0 = oldest
+cells := emu.ScrollbackLine(0)     // copy of the oldest line's cells
+rows := emu.ScrollbackRows(0, n)   // ANSI strings, padded to screen width
+emu.SetScrollbackSize(50_000)
+emu.ClearScrollback()
+emu.IsAltScreen()                  // alternate screen has no scrollback
+emu.MouseReportingEnabled()        // program wants mouse events
 ```
 
 ## Limitations and Known Issues
