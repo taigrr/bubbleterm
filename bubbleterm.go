@@ -346,7 +346,9 @@ func (m *Model) setScrollOffset(offset int) {
 // tracking, or that run on the alternate screen (vim, less, htop), receive
 // the event; otherwise vertical wheel events scroll the history.
 func (m *Model) handleMouseWheel(x, y int, button tea.MouseButton) tea.Cmd {
-	if m.emulator.MouseReportingEnabled() || m.emulator.IsAltScreen() {
+	// Once scrolled back, keep the wheel on the history even if the program
+	// enabled mouse reporting meanwhile, so the user can scroll back down.
+	if (m.emulator.MouseReportingEnabled() && m.scrollOffset == 0) || m.emulator.IsAltScreen() {
 		return sendMouseWheel(m.emulator, x, y, int(button))
 	}
 	switch button {
@@ -393,11 +395,20 @@ func (m *Model) refreshView() {
 	// Index the history against the scrollback length captured with the
 	// frame, so lines pushed after the frame was rendered are not shown twice
 	// (once from the scrollback and again from the stale frame rows).
-	sbLen := m.frame.ScrollbackLen
+	// The live length can only be smaller after the history was cleared or
+	// shrunk, in which case the frame's indices no longer exist.
+	sbLen := min(m.frame.ScrollbackLen, m.emulator.ScrollbackLen())
 	m.scrollOffset = min(m.scrollOffset, sbLen)
+	if m.scrollOffset == 0 {
+		m.cachedView = strings.Join(m.frame.Rows, "\n")
+		return
+	}
+	// Use the frame's height so a resize that has not produced a new frame
+	// yet cannot mix row counts.
+	height := len(m.frame.Rows)
 	top := sbLen - m.scrollOffset
-	rows := m.emulator.ScrollbackRows(top, min(top+m.height, sbLen))
-	if remaining := m.height - len(rows); remaining > 0 {
+	rows := m.emulator.ScrollbackRows(top, min(top+height, sbLen))
+	if remaining := height - len(rows); remaining > 0 {
 		rows = append(rows, m.frame.Rows[:min(remaining, len(m.frame.Rows))]...)
 	}
 	m.cachedView = strings.Join(rows, "\n")

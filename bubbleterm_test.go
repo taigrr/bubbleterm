@@ -1432,3 +1432,33 @@ func TestModelClickResetsScroll(t *testing.T) {
 		t.Fatalf("ScrollOffset after click = %d, want 0", got)
 	}
 }
+
+func TestModelWheelScrollsDownAfterMouseReportingEnabled(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	model.ScrollUp(wheelScrollLines)
+	enableMouseReporting(t, model, pw)
+	if _, cmd := model.Update(wheel(tea.MouseWheelDown)); cmd != nil {
+		t.Fatal("expected wheel to keep scrolling history while scrolled back")
+	}
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0", got)
+	}
+	if _, cmd := model.Update(wheel(tea.MouseWheelUp)); cmd == nil {
+		t.Fatal("expected wheel to be forwarded once back on the live screen")
+	}
+}
+
+func TestModelClearScrollbackWhileScrolled(t *testing.T) {
+	model, pw := newScrollTestModel(t)
+	feedLines(t, model, pw, 0, 12, 8)
+
+	model.ScrollUp(wheelScrollLines)
+	model.GetEmulator().ClearScrollback()
+	model.ScrollUp(1)
+	if got := model.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset after ClearScrollback = %d, want 0", got)
+	}
+	assertView(t, model, "line 8", "line 9", "line 10", "line 11", "")
+}
