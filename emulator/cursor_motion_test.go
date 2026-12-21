@@ -1,14 +1,20 @@
 package emulator
 
 import (
-	"io"
+	"fmt"
 	"reflect"
 	"testing"
-	"time"
 )
 
 func TestPipeCursorMotion(t *testing.T) {
-	// Start at column 4, row 3. ANSI coordinates are one-based; Cursor is zero-based.
+	const (
+		cols = 10
+		rows = 6
+		// startSequence places the cursor at row 3, column 4 (one-based), which
+		// Cursor reports zero-based as startPosition.
+		startSequence = "\x1b[3;4H"
+	)
+	startPosition := Pos{X: 3, Y: 2}
 	cases := []struct {
 		name     string
 		sequence string
@@ -19,8 +25,8 @@ func TestPipeCursorMotion(t *testing.T) {
 		{"right counted", "\x1b[3C", Pos{6, 2}},
 		{"left default", "\x1b[D", Pos{2, 2}},
 		{"up clamps", "\x1b[999A", Pos{3, 0}},
-		{"down clamps", "\x1b[999B", Pos{3, 5}},
-		{"right clamps", "\x1b[999C", Pos{9, 2}},
+		{"down clamps", "\x1b[999B", Pos{3, rows - 1}},
+		{"right clamps", "\x1b[999C", Pos{cols - 1, 2}},
 		{"left clamps", "\x1b[999D", Pos{0, 2}},
 		{"next line", "\x1b[2E", Pos{0, 4}},
 		{"previous line", "\x1b[F", Pos{0, 1}},
@@ -28,40 +34,29 @@ func TestPipeCursorMotion(t *testing.T) {
 		{"absolute row", "\x1b[5d", Pos{3, 4}},
 		{"home defaults", "\x1b[H", Pos{0, 0}},
 		{"absolute position", "\x1b[4;7H", Pos{6, 3}},
-		{"position clamps", "\x1b[999;999H", Pos{9, 5}},
+		{"position clamps", "\x1b[999;999H", Pos{cols - 1, rows - 1}},
 		{"carriage return", "\r", Pos{0, 2}},
 		{"backspace", "\b", Pos{2, 2}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			output, feed := io.Pipe()
-			emulator, err := NewFromPipes(10, 6, output, &testWriter{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = emulator.Close() })
-			t.Cleanup(func() { _ = feed.Close() })
+			terminal, output := newPipeTestEmulator(t, cols, rows)
 			writeAndWait := func(sequence string, want Pos) {
 				t.Helper()
-				if _, err := feed.Write([]byte(sequence)); err != nil {
-					t.Fatal(err)
-				}
-				deadline := time.Now().Add(2 * time.Second)
-				for {
-					position, visible := emulator.Cursor()
-					if position == want && visible {
-						return
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("Cursor after %q = %v, visible %v; want %v, visible true", sequence, position, visible, want)
-					}
-					time.Sleep(time.Millisecond)
-				}
+				writePipeOutput(t, output, sequence)
+				var position Pos
+				var visible bool
+				waitForEmulator(t, terminal, func() bool {
+					position, visible = terminal.Cursor()
+					return position == want && visible
+				}, func() string {
+					return fmt.Sprintf("cursor after %q = %v, visible %v; want %v, visible true", sequence, position, visible, want)
+				})
 			}
-			writeAndWait("\x1b[3;4H", Pos{3, 2})
-			before := emulator.GetScreen()
+			writeAndWait(startSequence, startPosition)
+			before := terminal.GetScreen()
 			writeAndWait(tc.sequence, tc.want)
-			after := emulator.GetScreen()
+			after := terminal.GetScreen()
 			if !reflect.DeepEqual(after.Rows, before.Rows) {
 				t.Fatalf("cursor motion changed rendered rows: before %q, after %q", before.Rows, after.Rows)
 			}
@@ -73,7 +68,7 @@ func TestPipeCursorMotion(t *testing.T) {
 					t.Errorf("damage reason = %v, want CRCursor", damage.Reason)
 				}
 			}
-			if cached := emulator.GetScreen(); len(cached.Damage) != 0 || !reflect.DeepEqual(cached.Rows, after.Rows) {
+			if cached := terminal.GetScreen(); len(cached.Damage) != 0 || !reflect.DeepEqual(cached.Rows, after.Rows) {
 				t.Fatalf("unchanged frame not cached: %+v", cached)
 			}
 		})
