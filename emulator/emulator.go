@@ -10,9 +10,9 @@ import (
 	"sync"
 	"syscall"
 
+	vt "charm.land/cvt"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 	"github.com/google/uuid"
 )
