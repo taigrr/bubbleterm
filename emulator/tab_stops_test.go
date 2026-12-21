@@ -1,15 +1,17 @@
 package emulator
 
 import (
-	"io"
+	"fmt"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/charmbracelet/x/ansi"
 )
 
 func TestEmulatorTabStops(t *testing.T) {
+	const (
+		cols       = 32
+		rows       = 2
+		lastColumn = cols - 1
+	)
 	tests := []struct {
 		name   string
 		output string
@@ -19,49 +21,33 @@ func TestEmulatorTabStops(t *testing.T) {
 		{"forward two stops", "\x1b[2I", 16},
 		{"backward two stops", "\x1b[1;25H\x1b[2Z", 8},
 		{"backward clamps at first column", "\x1b[9Z", 0},
-		{"forward clamps at last column", "\x1b[9I", 31},
+		{"forward clamps at last column", "\x1b[9I", lastColumn},
 		{"custom stop", "\x1b[3g\x1b[1;6H\x1bH\r\t", 5},
 		{"clear current stop", "\x1b[1;9H\x1b[g\r\t", 16},
-		{"clear all stops", "\x1b[3g\t", 31},
+		{"clear all stops", "\x1b[3g\t", lastColumn},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			outputReader, outputWriter := io.Pipe()
-			t.Cleanup(func() { _ = outputReader.Close(); _ = outputWriter.Close() })
-			inputWriter := &captureWriteCloser{writes: make(chan []byte, 1)}
-			terminal, err := NewFromPipes(32, 2, outputReader, inputWriter)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = terminal.Close() })
+			terminal, output := newPipeTestEmulator(t, cols, rows)
 
-			// Move to the second row before writing a marker so even a last-column
-			// tab is distinguishable from autowrap. The marker also synchronizes
-			// assertions with the asynchronous output reader without fixed sleeps.
-			if _, err := io.WriteString(outputWriter, test.output+"\x1b[2d!"); err != nil {
-				t.Fatal(err)
+			// VPA moves to the second row while keeping the column, so the marker
+			// shows where the tab landed; a last-column tab stays distinguishable
+			// from autowrap. The marker also synchronizes with the read loop.
+			writePipeOutput(t, output, test.output+"\x1b[2d!")
+			var markerRow string
+			waitForEmulator(t, terminal, func() bool {
+				markerRow = cellRowText(terminal.GetCells())[1]
+				return strings.Contains(markerRow, "!")
+			}, func() string { return fmt.Sprintf("row 1 = %q", markerRow) })
+
+			want := strings.Repeat(" ", test.column) + "!" + strings.Repeat(" ", lastColumn-test.column)
+			if markerRow != want {
+				t.Fatalf("row = %q, want %q", markerRow, want)
 			}
-			deadline := time.NewTimer(2 * time.Second)
-			defer deadline.Stop()
-			for {
-				frame := terminal.GetScreen()
-				if strings.Contains(ansi.Strip(frame.Rows[1]), "!") {
-					want := strings.Repeat(" ", test.column) + "!" + strings.Repeat(" ", 31-test.column)
-					if got := ansi.Strip(frame.Rows[1]); got != want {
-						t.Fatalf("row = %q, want %q", got, want)
-					}
-					position, _ := terminal.Cursor()
-					wantColumn := min(test.column+1, 31)
-					if position.X != wantColumn || position.Y != 1 {
-						t.Fatalf("cursor = %+v, want (%d, 1)", position, wantColumn)
-					}
-					break
-				}
-				select {
-				case <-terminal.NotifyChanged():
-				case <-deadline.C:
-					t.Fatal("timed out waiting for tab-stop output")
-				}
+			position, _ := terminal.Cursor()
+			wantColumn := min(test.column+1, lastColumn)
+			if position.X != wantColumn || position.Y != 1 {
+				t.Fatalf("cursor = %+v, want (%d, 1)", position, wantColumn)
 			}
 		})
 	}
