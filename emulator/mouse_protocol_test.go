@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/x/vt"
+	vt "charm.land/cvt"
 )
 
 // Assert the actual child-input bytes, not just that mouse methods return nil.
